@@ -1,0 +1,1455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Prompt-a-thon Merged Game</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Pixelify+Sans:wght@700&display=swap');
+
+        body {
+            margin: 0; padding: 0;
+            display: flex; justify-content: center; align-items: center;
+            height: 100vh; background-color: #1e272e;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            overflow: hidden; touch-action: none; 
+        }
+        canvas {
+            display: block; width: 100vw; height: 100vh;
+            image-rendering: pixelated; position: absolute; z-index: 1;
+        }
+
+        /* UI Styles */
+        #uiLayer {
+            position: absolute; width: 100%; height: 100%;
+            pointer-events: none; z-index: 10;
+            display: flex; /* Always flex */
+            flex-direction: column; justify-content: space-between;
+            font-family: 'Pixelify Sans', sans-serif; color: #fff;
+        }
+        .top-bar {
+            display: flex; justify-content: space-between; align-items: flex-start;
+            padding: 20px 40px; text-shadow: 3px 3px #000;
+        }
+        .score-panel { font-size: 36px; color: #f1c40f; display: flex; align-items: center;}
+        
+        #ammoContainer {
+            margin-left: 30px;
+            color: #e74c3c;
+            display: none;
+        }
+
+        .weather-panel { text-align: right; }
+        #timer { font-size: 24px; color: #fff; }
+        #weatherStatus { font-size: 16px; color: #f1c40f; text-transform: uppercase; margin-top: 4px; }
+
+        #endScreen {
+            display: none; position: absolute;
+            width: 100vw; height: 100vh; background: rgba(0,0,0,0.6);
+            z-index: 20; flex-direction: column; justify-content: center;
+            align-items: center; text-align: center;
+            font-family: 'Pixelify Sans', sans-serif;
+        }
+        #endScreen.visible { display: flex; }
+        .game-over-title { font-size: 60px; color: #fff; text-shadow: 4px 4px #e74c3c; margin-bottom: 20px; }
+       
+        .btn {
+            font-family: 'Pixelify Sans', sans-serif; font-size: 24px;
+            padding: 15px 40px; background: #2ecc71; border: 4px solid #27ae60;
+            color: white; cursor: pointer; margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas"></canvas>
+
+    <div id="uiLayer">
+        <div class="top-bar">
+            <div class="score-panel">
+                POINTS: <span id="scoreText">0</span>
+                <div id="ammoContainer">AMMO: <span id="ammoText">0</span></div>
+            </div>
+            <div class="weather-panel">
+                <div id="modeText"></div>
+                <div id="timer">CLOCK: <span id="timeVal">0:00</span></div>
+                <div id="weatherStatus"><span id="cycleVal">DAY</span> | <span id="seasonVal">SUMMER</span></div>
+            </div>
+        </div>
+    </div>
+
+    <div id="endScreen">
+        <div class="game-over-title" id="gameOverMsg">SPUN OUT!</div>
+        <button class="btn" onclick="initWalkingPhase()">RETRY</button>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const scoreEl = document.getElementById('scoreText');
+        const modeEl = document.getElementById('modeText');
+        const ammoContainer = document.getElementById('ammoContainer');
+        const ammoText = document.getElementById('ammoText');
+
+        let GAME_MODE = 'WALKING'; // 'WALKING' or 'FLYING'
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+        // Shared Configs & State
+        const CONFIG = {
+            baseSpeed: 5,
+            playerSpeed: 5,
+            jumpForce: -11,
+            gravityGround: 0.6,
+            groundHeight: 0,
+            playerLimitX: 0,
+            
+            // Flying Mode
+            gravitySky: 0.3,
+            rocketJump: -7,
+            skySpeed: 5,
+            
+            // Gun specific
+            startingAmmo: 25,
+            
+            // Environment specific
+            treeScrollSpeed: 2
+        };
+
+        const SEASONS = ["SUMMER", "SPRING", "RAINY", "FALL", "WINTER"];
+        const COLOR_MAP = {
+            SUMMER: '#5c94fc', SPRING: '#E6E6FA', RAINY: '#4b6584', FALL: '#e67e22', WINTER: '#bdc3c7',
+            NIGHT: '#0a0d16', SUNRISE: '#ffb8b8', SUNSET: '#fbc531'
+        };
+
+        const keys = {
+            Space: false,
+            ArrowUp: false,
+            ArrowLeft: false,
+            ArrowRight: false,
+            KeyE: false
+        };
+
+        let state = {
+            frames: 0,
+            currentSpeed: CONFIG.baseSpeed,
+            score: 0,
+            isGameOver: false,
+            cameraX: 0,
+            skyFrames: 0,
+            nextRockFrame: 100,
+            rocketPhaseCleared: false,
+            
+            // Environment State
+            startTime: Date.now(),
+            elapsedSeconds: 0,
+            season: "SUMMER",
+            lightning: 0,
+            stars: [],
+            birdFlock: [],
+            trees: [],
+            particles: []
+        };
+
+        let mouseX = canvas.width / 2;
+        let mouseY = canvas.height / 2;
+
+        window.addEventListener('mousemove', (e) => {
+            mouseX = e.clientX;
+            mouseY = e.clientY;
+        });
+
+        function playThunder() {
+            if (audioCtx.state === 'suspended') return;
+            const bufferSize = 2 * audioCtx.sampleRate, buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate), output = buffer.getChannelData(0);
+            for (let i = 0; i < bufferSize; i++) output[i] = Math.random() * 2 - 1;
+            const whiteNoise = audioCtx.createBufferSource(); whiteNoise.buffer = buffer;
+            const filter = audioCtx.createBiquadFilter(); filter.type = "lowpass"; filter.frequency.setValueAtTime(100, audioCtx.currentTime);
+            filter.frequency.exponentialRampToValueAtTime(10, audioCtx.currentTime + 2.5);
+            const gain = audioCtx.createGain(); gain.gain.setValueAtTime(0.6, audioCtx.currentTime); gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 2.5);
+            whiteNoise.connect(filter); filter.connect(gain); gain.connect(audioCtx.destination); whiteNoise.start();
+        }
+
+        function hexToRgb(hex) {
+            const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+            return result ? { r: parseInt(result[1], 16), g: parseInt(result[2], 16), b: parseInt(result[3], 16) } : {r:0,g:0,b:0};
+        }
+
+        function lerpColor(color1, color2, factor) {
+            const c1 = hexToRgb(color1); const c2 = hexToRgb(color2);
+            return `rgb(${Math.round(c1.r + (c2.r - c1.r) * factor)},${Math.round(c1.g + (c2.g - c1.g) * factor)},${Math.round(c1.b + (c2.b - c1.b) * factor)})`;
+        }
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            CONFIG.groundHeight = canvas.height * 0.22;
+            CONFIG.playerLimitX = canvas.width / 2;
+            
+            if (GAME_MODE === 'WALKING' && typeof player !== 'undefined' && player.isGrounded) {
+                player.y = canvas.height - CONFIG.groundHeight - player.height;
+            }
+            
+            state.stars = Array.from({length: 80}, () => ({x: Math.random()*canvas.width, y: Math.random()*(canvas.height/2), s: Math.random()*2 + 1, phase: Math.random() * Math.PI * 2}));
+            state.trees = Array.from({length: 6}, (_, i) => ({ x: i * (canvas.width / 5), w: 60 + Math.random() * 40 }));
+        }
+        window.addEventListener('resize', resizeCanvas);
+
+
+        // ================= WALKING MODE =================
+
+        class EnvironmentParticle {
+            constructor(type) { this.type = type; this.reset(); }
+            reset() { this.x = Math.random() * (canvas.width + 100); this.y = -40; this.speed = (this.type === 'rain') ? (18 + Math.random() * 5) : (this.type === 'snow' ? 2 : 1.5); this.w = (this.type === 'rain') ? 3 : 8; this.h = (this.type === 'rain') ? 20 : 8; this.sway = Math.random() * 100; }
+            update() { this.y += this.speed; if (this.type !== 'rain') this.x += Math.sin(state.frames * 0.02 + this.sway) * 1.5; if (this.y > canvas.height + 20) this.reset(); }
+            draw() { const colors = { blossom: '#ffb7c5', rain: '#74b9ff', leaf: '#d35400', snow: '#fff' }; ctx.fillStyle = colors[this.type]; ctx.fillRect(this.x, this.y, this.w, this.h); }
+        }
+
+        class Bird {
+            constructor(offsetX, offsetY) { this.x = -100 + offsetX; this.baseY = 100 + offsetY; this.speed = 2.5; }
+            update() { this.x += this.speed; }
+            draw() {
+                ctx.fillStyle = "#000"; const wing = Math.sin(state.frames * 0.15) > 0 ? -4 : 4;
+                ctx.fillRect(this.x, this.baseY, 6, 2); ctx.fillRect(this.x - 4, this.baseY + wing, 4, 2); ctx.fillRect(this.x + 6, this.baseY + wing, 4, 2);
+            }
+        }
+
+        function drawTree(x, w, season, groundY) {
+            const h = w * 1.5;
+            ctx.fillStyle = "#5d4037"; ctx.fillRect(x + w/2 - 10, groundY - 40, 20, 40);
+            let leafCol = "#2ecc71";
+            if (season === "SPRING") leafCol = "#f8a5c2";
+            if (season === "FALL") leafCol = "#a04000";
+            if (season === "WINTER") leafCol = "#ffffff";
+            ctx.fillStyle = leafCol;
+            if (season === "WINTER") {
+                ctx.fillRect(x + w/4, groundY - 60, w/2, 10); ctx.fillRect(x + w/8, groundY - 80, w/1.2, 8);
+            } else {
+                ctx.fillRect(x, groundY - h - 20, w, h);
+                ctx.fillStyle = "rgba(0,0,0,0.1)"; ctx.fillRect(x + w/2, groundY - h - 20, w/2, h);
+            }
+        }
+
+        function drawPixelCloud(x, y, scale, color = "rgba(255, 255, 255, 0.8)") {
+            ctx.fillStyle = color;
+            ctx.fillRect(x, y, 40 * scale, 10 * scale);
+            ctx.fillRect(x + 10 * scale, y - 10 * scale, 20 * scale, 10 * scale);
+        }
+
+        function updateEnvironment() {
+            state.elapsedSeconds = (Date.now() - state.startTime) / 1000;
+            if (state.isGameOver) return { sky: COLOR_MAP[state.season], cycleName: "DAY" };
+
+            let seasonIdx = Math.floor(state.elapsedSeconds / 30) % SEASONS.length;
+            let currentSeason = SEASONS[seasonIdx];
+            if (state.season !== currentSeason) {
+                state.season = currentSeason; state.particles = [];
+                let pType = { SPRING: 'blossom', RAINY: 'rain', FALL: 'leaf', WINTER: 'snow' }[state.season];
+                if (pType) for(let i=0; i<40; i++) state.particles.push(new EnvironmentParticle(pType));
+            }
+            if (state.season === "SUMMER" && state.birdFlock.length === 0 && Math.random() < 0.01) {
+                state.birdFlock = [new Bird(0,0), new Bird(-20,20), new Bird(-20,-20), new Bird(-40,40), new Bird(-40,-40)];
+            }
+            state.birdFlock.forEach(b => b.update());
+            state.birdFlock = state.birdFlock.filter(b => b.x < canvas.width + 150);
+            
+            const loopSec = state.elapsedSeconds % 60;
+            let currentSky, cycleName;
+            if (loopSec < 10) { currentSky = lerpColor(COLOR_MAP.NIGHT, COLOR_MAP.SUNRISE, loopSec / 10); cycleName = "SUNRISE"; }
+            else if (loopSec < 20) { currentSky = lerpColor(COLOR_MAP.SUNRISE, COLOR_MAP[state.season], (loopSec - 10) / 10); cycleName = "DAY"; }
+            else if (loopSec < 40) { currentSky = COLOR_MAP[state.season]; cycleName = "DAY"; }
+            else if (loopSec < 50) { currentSky = lerpColor(COLOR_MAP[state.season], COLOR_MAP.SUNSET, (loopSec - 40) / 10); cycleName = "SUNSET"; }
+            else { currentSky = lerpColor(COLOR_MAP.SUNSET, COLOR_MAP.NIGHT, (loopSec - 50) / 10); cycleName = "NIGHT"; }
+            
+            if (state.season === "RAINY" && state.frames % 300 === 0) { state.lightning = 12; playThunder(); }
+            if (state.lightning > 0) state.lightning--;
+            
+            document.getElementById('timeVal').innerText = Math.floor(state.elapsedSeconds);
+            document.getElementById('cycleVal').innerText = cycleName; document.getElementById('seasonVal').innerText = state.season;
+            
+            return { sky: state.lightning > 0 ? "#fff" : currentSky, cycleName };
+        }
+
+        class Particle {
+            constructor(x, y, vx, vy, size, color) {
+                this.x = x; this.y = y; this.vx = vx; this.vy = vy;
+                this.size = Math.max(1, size); this.color = color;
+                this.alpha = 1; this.markedForDeletion = false;
+            }
+            update() {
+                this.x += this.vx - state.currentSpeed;
+                this.y += this.vy;
+                this.alpha -= 0.04; this.size *= 0.95;
+                if (this.alpha <= 0 || this.size < 0.2) this.markedForDeletion = true;
+            }
+            draw() {
+                ctx.save();
+                ctx.globalAlpha = Math.max(0, this.alpha);
+                ctx.fillStyle = this.color;
+                ctx.beginPath(); ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2); ctx.fill();
+                ctx.restore();
+            }
+        }
+
+        class GroundCloud {
+            constructor() {
+                this.width = 100 + Math.random() * 60;
+                this.height = 40 + Math.random() * 20;
+                this.x = canvas.width + Math.random() * 100;
+                this.y = Math.random() * (canvas.height / 2 - this.height);
+                this.speed = (Math.random() * 0.5 + 0.1) * (state.currentSpeed * 0.2);
+                this.markedForDeletion = false;
+            }
+            update() {
+                this.x -= this.speed;
+                if (this.x + this.width < 0) this.markedForDeletion = true;
+            }
+            draw() {
+                ctx.save(); ctx.translate(this.x, this.y);
+                ctx.fillStyle = '#ffffff'; ctx.globalAlpha = 0.85; 
+                ctx.beginPath();
+                ctx.arc(this.width * 0.2, this.height * 0.7, this.height * 0.3, Math.PI * 0.5, Math.PI * 1.5);
+                ctx.arc(this.width * 0.45, this.height * 0.4, this.height * 0.4, Math.PI, Math.PI * 2);
+                ctx.arc(this.width * 0.75, this.height * 0.5, this.height * 0.3, Math.PI, Math.PI * 2);
+                ctx.arc(this.width * 0.85, this.height * 0.75, this.height * 0.25, Math.PI * 1.5, Math.PI * 0.5);
+                ctx.closePath(); ctx.fill(); ctx.restore();
+            }
+        }
+
+        class QuestionBox {
+            constructor() {
+                // Randomize sizes for Dino-style clearance jumps
+                this.w = 40 + Math.floor(Math.random() * 40); 
+                this.h = 40 + Math.floor(Math.random() * 20); 
+                this.worldX = state.cameraX + canvas.width + 50;
+                this.y = canvas.height - CONFIG.groundHeight - this.h;
+                this.passed = false;
+                this.markedForDeletion = false;
+            }
+            draw() {
+                let screenX = this.worldX - state.cameraX;
+                if (screenX > canvas.width || screenX + this.w < 0) return;
+                
+                ctx.save();
+                ctx.translate(screenX, this.y);
+                
+                // Box background
+                ctx.fillStyle = '#e67e22'; ctx.fillRect(0, 0, this.w, this.h);
+                // Shadow / Depth
+                ctx.fillStyle = '#d35400'; ctx.fillRect(0, this.h - 5, this.w, 5); ctx.fillRect(this.w - 5, 0, 5, this.h);
+                // Highlights
+                ctx.fillStyle = '#f39c12'; ctx.fillRect(0, 0, this.w, 5); ctx.fillRect(0, 0, 5, this.h);
+                // The Question Mark
+                ctx.fillStyle = '#f1c40f'; ctx.font = 'bold 30px "Pixelify Sans", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+                // Drop shadow for the ?
+                ctx.fillStyle = '#c0392b'; ctx.fillText('?', this.w/2 + 2, this.h/2 + 2);
+                ctx.fillStyle = '#f1c40f'; ctx.fillText('?', this.w/2, this.h/2);
+
+                // Corner bolts
+                ctx.fillStyle = '#c0392b';
+                ctx.fillRect(4, 4, 4, 4); ctx.fillRect(this.w - 8, 4, 4, 4);
+                ctx.fillRect(4, this.h - 8, 4, 4); ctx.fillRect(this.w - 8, this.h - 8, 4, 4);
+
+                ctx.restore();
+            }
+            checkCollision(pl) {
+                let screenX = this.worldX - state.cameraX;
+                return (pl.x + pl.width > screenX && pl.x < screenX + this.w && 
+                        pl.y + pl.height > this.y && pl.y < this.y + this.h);
+            }
+            checkBulletCollision(bl) {
+                let screenX = this.worldX - state.cameraX;
+                // Treat bullet as point
+                return (bl.x > screenX && bl.x < screenX + this.w &&
+                        bl.y > this.y && bl.y < this.y + this.h);
+            }
+        }
+
+        class CrimsonBall {
+            constructor() {
+                this.r = 25;
+                this.worldX = state.cameraX + canvas.width + 100;
+                // Float at varied heights, mostly aiming for player height range
+                this.y = canvas.height - CONFIG.groundHeight - player.height - (Math.random() * 150);
+                this.baseY = this.y;
+                this.speedX = 2 + Math.random() * 3;
+                this.passed = false;
+                this.markedForDeletion = false;
+                this.flyOffset = Math.random() * Math.PI * 2;
+            }
+            draw() {
+                let screenX = this.worldX - state.cameraX;
+                if (screenX > canvas.width || screenX + this.r * 2 < 0) return;
+                
+                this.y = this.baseY + Math.sin(state.frames * 0.05 + this.flyOffset) * 40;
+                // slowly moves left inherently
+                this.worldX -= this.speedX;
+
+                ctx.save();
+                ctx.translate(screenX, this.y);
+                
+                // Shadow glow
+                ctx.shadowBlur = 15; ctx.shadowColor = "#c0392b";
+                
+                // Crimson core
+                let radGrad = ctx.createRadialGradient(0, -this.r/3, 0, 0, 0, this.r);
+                radGrad.addColorStop(0, '#e74c3c');
+                radGrad.addColorStop(1, '#900C3F');
+                ctx.fillStyle = radGrad;
+                ctx.beginPath(); ctx.arc(0, 0, this.r, 0, Math.PI * 2); ctx.fill();
+
+                // Eyes
+                ctx.shadowBlur = 0;
+                ctx.fillStyle = '#f1c40f'; // yellow eyes
+                ctx.beginPath(); ctx.ellipse(-8, -5, 4, 8, 0, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.ellipse(8, -5, 4, 8, 0, 0, Math.PI*2); ctx.fill();
+                
+                ctx.fillStyle = 'black';
+                ctx.beginPath(); ctx.arc(-8, -5, 2, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.arc(8, -5, 2, 0, Math.PI*2); ctx.fill();
+
+                ctx.restore();
+            }
+            checkCollision(pl) {
+                let screenX = this.worldX - state.cameraX;
+                // simple distance check
+                let dx = (pl.x + pl.width/2) - screenX;
+                let dy = (pl.y + pl.height/2) - this.y;
+                let dist = Math.sqrt(dx*dx + dy*dy);
+                return dist < this.r + 15; 
+            }
+            checkBulletCollision(bl) {
+                let screenX = this.worldX - state.cameraX;
+                let dx = bl.x - screenX;
+                let dy = bl.y - this.y;
+                return Math.sqrt(dx*dx + dy*dy) < this.r + 10;
+            }
+        }
+
+        class GunItem {
+            constructor() {
+                this.w = 40; this.h = 24;
+                this.worldX = state.cameraX + canvas.width + 100;
+                this.y = canvas.height - CONFIG.groundHeight - this.h - 10;
+                this.markedForDeletion = false;
+            }
+            update() {
+                if (this.worldX - state.cameraX + this.w < 0) this.markedForDeletion = true;
+            }
+            draw() {
+                let screenX = this.worldX - state.cameraX;
+                if (screenX > canvas.width || screenX + this.w < 0) return;
+
+                ctx.save();
+                ctx.translate(screenX, this.y);
+                
+                let floatY = Math.sin(state.frames * 0.1) * 6;
+                ctx.translate(0, floatY);
+
+                ctx.shadowBlur = 15; ctx.shadowColor = "#f1c40f";
+                
+                const p = 2; 
+                ctx.fillStyle = '#2c3e50'; 
+                ctx.fillRect(4*p, 2*p, 12*p, 3*p); 
+                ctx.fillRect(7*p, 5*p, 4*p, 5*p);  
+                ctx.fillStyle = '#e74c3c';
+                ctx.fillRect(16*p, 2*p, 2*p, 3*p);
+
+                ctx.restore();
+            }
+            checkCollision(pl) {
+                let screenX = this.worldX - state.cameraX;
+                // Allow jumping cleanly over it
+                if (!pl.isGrounded && pl.y + pl.height < this.y) return false;
+                
+                return (pl.x + pl.width > screenX && pl.x < screenX + this.w &&
+                        pl.y + pl.height > this.y && pl.y < this.y + this.h);
+            }
+        }
+
+        class Bullet {
+            constructor(x, y, targetX, targetY) {
+                this.x = x; this.y = y;
+                this.speed = 18;
+                
+                let dx = targetX - x;
+                let dy = targetY - y;
+                let angle = Math.atan2(dy, dx);
+                
+                this.vx = Math.cos(angle) * this.speed;
+                this.vy = Math.sin(angle) * this.speed;
+                this.w = 12; this.h = 4;
+                this.angle = angle;
+                
+                this.markedForDeletion = false;
+            }
+            update() {
+                this.x += this.vx - state.currentSpeed;
+                this.y += this.vy;
+                if (this.x > canvas.width + 100 || this.x < -100 || this.y < -100 || this.y > canvas.height + 100) {
+                    this.markedForDeletion = true;
+                }
+            }
+            draw() {
+                ctx.save();
+                ctx.translate(this.x, this.y);
+                ctx.rotate(this.angle);
+                ctx.fillStyle = '#f1c40f';
+                ctx.fillRect(0, -this.h/2, this.w, this.h);
+                // Trail
+                ctx.fillStyle = 'rgba(241, 196, 15, 0.4)';
+                ctx.fillRect(-this.w, -this.h/2, this.w, this.h);
+                ctx.restore();
+            }
+        }
+
+
+        class Player {
+            constructor() {
+                this.width = 30; this.height = 40;
+                this.x = Math.min(100, canvas.width * 0.1);
+                this.y = canvas.height - CONFIG.groundHeight - this.height;
+                this.vy = 0; this.isGrounded = true;
+                this.jumps = 0;
+                
+                this.hasGun = false;
+                this.ammo = 0;
+            }
+            update() {
+                if (state.isGameOver) return;
+                this.vy += CONFIG.gravityGround;
+                this.y += this.vy;
+
+                const groundY = canvas.height - CONFIG.groundHeight;
+                if (this.y + this.height >= groundY) {
+                    if (!this.isGrounded) {
+                        for(let i=0; i<8; i++) {
+                            particles.push(new Particle(
+                                this.x + this.width/2 + (Math.random()*20-10), groundY,
+                                (Math.random()-0.5)*3, -Math.random()*2 - 1, Math.random()*3 + 3, 'rgba(236, 240, 241, 0.7)'
+                            ));
+                        }
+                    }
+                    this.y = groundY - this.height;
+                    this.vy = 0; this.isGrounded = true;
+                    this.jumps = 0;
+                } else this.isGrounded = false;
+
+                // Jumping logic is now handled in handleInputDown to support precise double jumps
+
+                if (this.isGrounded && state.frames % 8 === 0 && (keys.ArrowLeft || keys.ArrowRight)) {
+                    particles.push(new Particle(
+                        this.x + 10, groundY, -1 - Math.random()*2, -Math.random() - 0.5, Math.random()*3 + 2, 'rgba(236, 240, 241, 0.5)'
+                    ));
+                }
+
+                let movingRight = false;
+                if (keys.ArrowLeft) this.x -= CONFIG.playerSpeed;
+                if (keys.ArrowRight) { this.x += CONFIG.playerSpeed; movingRight = true; }
+
+                if (this.x > CONFIG.playerLimitX) {
+                    state.cameraX += (this.x - CONFIG.playerLimitX);
+                    this.x = CONFIG.playerLimitX;
+                    state.currentSpeed = CONFIG.baseSpeed;
+                } else {
+                    state.currentSpeed = movingRight ? CONFIG.baseSpeed : 0;
+                }
+                if (this.x < 0) this.x = 0;
+            }
+            draw() {
+                ctx.save(); ctx.translate(this.x, this.y);
+                let bounceY = this.isGrounded ? Math.abs(Math.sin(state.frames * 0.2)) * 2 : 0;
+                ctx.translate(0, -bounceY);
+
+                const u = this.width / 12; const v = this.height / 16;
+                const R = '#e52521'; const BL = '#0043bb'; const P = '#ffcca6'; const BR = '#5c3a21'; const Y = '#fdf104'; 
+
+                ctx.fillStyle = R; ctx.fillRect(3*u, 0*v, 5*u, 2*v); ctx.fillRect(2*u, 2*v, 9*u, 1*v); 
+                ctx.fillStyle = BR; ctx.fillRect(2*u, 3*v, 3*u, 3*v); ctx.fillRect(1*u, 4*v, 1*u, 3*v); 
+                ctx.fillStyle = P; ctx.fillRect(5*u, 3*v, 4*u, 4*v); ctx.fillRect(9*u, 4*v, 2*u, 2*v); ctx.fillRect(3*u, 6*v, 6*u, 1*v); 
+                ctx.fillStyle = BR; ctx.fillRect(7*u, 3*v, 1*u, 2*v); ctx.fillRect(7*u, 5*v, 4*u, 1*v); 
+                ctx.fillStyle = R; ctx.fillRect(2*u, 7*v, 3*u, 4*v); ctx.fillRect(7*u, 7*v, 3*u, 4*v); ctx.fillRect(4*u, 7*v, 4*u, 2*v); 
+                ctx.fillStyle = BL; ctx.fillRect(4*u, 9*v, 4*u, 4*v); ctx.fillRect(3*u, 8*v, 1*u, 3*v); ctx.fillRect(8*u, 8*v, 1*u, 3*v); 
+                ctx.fillStyle = Y; ctx.fillRect(3*u, 10*v, 1*u, 1*v); ctx.fillRect(8*u, 10*v, 1*u, 1*v); 
+                ctx.fillStyle = P; ctx.fillRect(1*u, 9*v, 2*u, 2*v); ctx.fillRect(9*u, 9*v, 2*u, 2*v); 
+                ctx.fillStyle = BR;
+                let stride = (this.isGrounded && (keys.ArrowRight || keys.ArrowLeft)) ? Math.sin(state.frames * 0.4) * 2 : 0;
+                ctx.fillRect((3 - stride)*u, 13*v, 3*u, 2*v); ctx.fillRect((6 + stride)*u, 13*v, 3*u, 2*v); 
+
+                // Draw Gun Attachment with barrel pivoting toward mouse
+                if (this.hasGun) {
+                    ctx.save();
+                    // Anchor point for player's arm
+                    ctx.translate(6*u, 9*v);
+                    
+                    let dx = mouseX - (this.x + 6*u);
+                    let dy = mouseY - (this.y + 9*v);
+                    let angle = Math.atan2(dy, dx);
+                    
+                    ctx.rotate(angle);
+                    
+                    ctx.fillStyle = '#2c3e50'; 
+                    // Move drawing to center on pivot
+                    ctx.fillRect(0, -v, 8*u, 2*v); // barrel
+                    ctx.fillStyle = '#e74c3c';
+                    ctx.fillRect(8*u, -v, 2*u, 2*v); // orange tip
+                    ctx.restore();
+                }
+
+                ctx.restore();
+            }
+        }
+
+        class RocketShip {
+            constructor() {
+                this.worldX = 2500; 
+                this.w = 54 * 2; this.h = 40 * 2;
+            }
+            draw() {
+                let screenX = this.worldX - state.cameraX;
+                if (screenX > canvas.width || screenX + this.w < 0) return;
+                
+                const groundY = canvas.height - CONFIG.groundHeight;
+                ctx.save(); ctx.translate(screenX + this.w/2, groundY - this.h + this.h/2);
+                ctx.translate(-this.w/4, -this.h/4); ctx.scale(2, 2); 
+                const p = 3;
+                ctx.fillStyle = "#e74c3c"; ctx.fillRect(-8*p, 2*p, 16*p, 4*p);
+                ctx.fillStyle = "#333"; ctx.fillRect(-7*p, 4*p, 4*p, 3*p); ctx.fillRect(3*p, 4*p, 4*p, 3*p);
+                ctx.restore();
+                
+                ctx.save(); ctx.fillStyle = '#f1c40f'; ctx.font = '24px "Segoe UI"';
+                ctx.fillText("ENTER ROCKET!", screenX, groundY - this.h - 30 + Math.sin(state.frames*0.1)*10);
+                ctx.restore();
+            }
+            checkCollision(pl) {
+                let screenX = this.worldX - state.cameraX;
+                const groundY = canvas.height - CONFIG.groundHeight;
+                
+                // Only trigger if player is generally grounded, meaning they didn't explicitly jump far over it
+                if (!pl.isGrounded && pl.y + pl.height < groundY - this.h + 20) return false;
+
+                return (pl.x + pl.width > screenX && pl.x < screenX + this.w);
+            }
+        }
+
+        // ================= FLYING MODE =================
+
+        class SkyCloud {
+            constructor(x) {
+                this.x = x || canvas.width + Math.random() * 200;
+                this.y = Math.random() * (canvas.height * 0.6);
+                this.speed = 0.5 + Math.random();
+                this.w = 60 + Math.random() * 40;
+            }
+            draw() {
+                ctx.fillStyle = "white"; ctx.globalAlpha = 0.9;
+                ctx.fillRect(this.x, this.y, this.w, 20); ctx.fillRect(this.x + 10, this.y - 10, this.w - 20, 10);
+                ctx.globalAlpha = 1.0;
+            }
+        }
+
+        class MarioKart {
+            constructor() {
+                this.x = 100; this.y = canvas.height / 2; this.vy = 0;
+                this.w = 54; this.h = 40; this.rotation = 0;
+            }
+            update() {
+                if (state.isGameOver) return;
+                this.vy += CONFIG.gravitySky; this.y += this.vy;
+                this.rotation = Math.min(Math.PI/8, Math.max(-Math.PI/8, this.vy * 0.05));
+                if (GAME_MODE === 'FLYING') {
+                    if (this.y < -this.h) { initSpacePhase(); return; }
+                    if (this.y + this.h > canvas.height) triggerGameOver("YOU HIT A THWOMP!");
+                } else if (GAME_MODE === 'SPACE') {
+                    if (this.y + this.h > canvas.height || this.y < -this.h) triggerGameOver("COLLISION WITH ASTEROID !");
+                }
+            }
+            draw() {
+                ctx.save(); ctx.translate(this.x + this.w/2, this.y + this.h/2); ctx.rotate(this.rotation);
+                const p = 3;
+
+                ctx.save();
+                ctx.translate(0, -7*p); 
+                ctx.scale(0.8, 0.8);
+                const u = 30 / 12; const v = 40 / 16;
+                const R = '#e52521'; const BL = '#0043bb'; const Pcolor = '#ffcca6'; const BR = '#5c3a21'; const Y = '#fdf104'; 
+                ctx.translate(-15, -40); 
+                ctx.fillStyle = R; ctx.fillRect(3*u, 0*v, 5*u, 2*v); ctx.fillRect(2*u, 2*v, 9*u, 1*v); 
+                ctx.fillStyle = BR; ctx.fillRect(2*u, 3*v, 3*u, 3*v); ctx.fillRect(1*u, 4*v, 1*u, 3*v); 
+                ctx.fillStyle = Pcolor; ctx.fillRect(5*u, 3*v, 4*u, 4*v); ctx.fillRect(9*u, 4*v, 2*u, 2*v); ctx.fillRect(3*u, 6*v, 6*u, 1*v); 
+                ctx.fillStyle = BR; ctx.fillRect(7*u, 3*v, 1*u, 2*v); ctx.fillRect(7*u, 5*v, 4*u, 1*v); 
+                ctx.fillStyle = R; ctx.fillRect(2*u, 7*v, 3*u, 4*v); ctx.fillRect(7*u, 7*v, 3*u, 4*v); ctx.fillRect(4*u, 7*v, 4*u, 2*v); 
+                ctx.fillStyle = BL; ctx.fillRect(4*u, 9*v, 4*u, 4*v); 
+                ctx.restore();
+
+                ctx.fillStyle = "#e74c3c"; ctx.fillRect(-8*p, 2*p, 16*p, 4*p);
+                ctx.fillStyle = "#333"; ctx.fillRect(-7*p, 4*p, 4*p, 3*p); ctx.fillRect(3*p, 4*p, 4*p, 3*p);
+                ctx.fillStyle = "#0055ff"; ctx.fillRect(-2*p, -3*p, 5*p, 6*p);
+                ctx.fillStyle = "#ff0000"; ctx.fillRect(-2*p, -6*p, 6*p, 2*p);
+                ctx.fillStyle = "#ffcc99"; ctx.fillRect(-1*p, -4*p, 5*p, 3*p);
+
+                if (state.frames % 5 === 0 && !state.isGameOver) {
+                    flyParticles.push(new Particle(
+                        this.x - 20, this.y + this.h/2 + (Math.random()*10-5),
+                        -state.currentSpeed - 2, (Math.random()-0.5)*2, Math.random()*2+2, 'rgba(241, 196, 15, 0.8)'
+                    ));
+                }
+
+                ctx.restore();
+            }
+        }
+
+        class Thwomp {
+            constructor() {
+                this.x = canvas.width; this.w = 70; this.gap = 220;
+                this.topHeight = Math.random() * (canvas.height - this.gap - 150) + 75;
+                this.passed = false;
+            }
+            update() { if (!state.isGameOver) this.x -= CONFIG.skySpeed; }
+            draw() {
+                ctx.fillStyle = "#7f8c8d"; ctx.strokeStyle = "#2c3e50"; ctx.lineWidth = 4;
+                ctx.fillRect(this.x, 0, this.w, this.topHeight); ctx.strokeRect(this.x, 0, this.w, this.topHeight);
+                const botY = this.topHeight + this.gap;
+                ctx.fillRect(this.x, botY, this.w, canvas.height - botY); ctx.strokeRect(this.x, botY, this.w, canvas.height - botY);
+                ctx.fillStyle = "white"; ctx.fillRect(this.x + 15, this.topHeight - 25, 8, 8); ctx.fillRect(this.x + 45, this.topHeight - 25, 8, 8);
+            }
+        }
+
+        class Asteroid {
+            constructor() {
+                this.w = 50 + Math.random() * 80;
+                this.x = canvas.width + 100;
+                this.y = Math.random() * (canvas.height - this.w);
+                this.passed = false;
+                
+                this.vertices = [];
+                let points = 8 + Math.floor(Math.random() * 6);
+                for (let i = 0; i < points; i++) {
+                    let angle = (i / points) * Math.PI * 2;
+                    let radius = (this.w / 2) * (0.7 + Math.random() * 0.4); 
+                    this.vertices.push({ x: Math.cos(angle) * radius, y: Math.sin(angle) * radius });
+                }
+
+                this.craters = Array.from({length: Math.floor(Math.random()*4 + 2)}, () => ({
+                    x: Math.random()*(this.w * 0.5) - (this.w * 0.25), 
+                    y: Math.random()*(this.w * 0.5) - (this.w * 0.25), 
+                    r: Math.random()*15+5
+                }));
+                this.rotation = Math.random() * Math.PI * 2;
+                this.rotSpeed = (Math.random() - 0.5) * 0.05;
+                this.vx = - (CONFIG.skySpeed * 1.8 + Math.random() * 3);
+                this.vy = (Math.random() - 0.5) * 2;
+            }
+            update() { 
+                if (!state.isGameOver) {
+                    this.x += this.vx; 
+                    this.y += this.vy;
+                    this.rotation += this.rotSpeed;
+                }
+            }
+            draw() {
+                ctx.save();
+                ctx.translate(this.x + this.w/2, this.y + this.w/2);
+                ctx.rotate(this.rotation);
+                
+                ctx.fillStyle = "#838d97"; ctx.strokeStyle = "#4a5360"; ctx.lineWidth = 3;
+                ctx.beginPath();
+                ctx.moveTo(this.vertices[0].x, this.vertices[0].y);
+                for(let i = 1; i < this.vertices.length; i++) {
+                    ctx.lineTo(this.vertices[i].x, this.vertices[i].y);
+                }
+                ctx.closePath();
+                ctx.fill(); ctx.stroke();
+                
+                ctx.fillStyle = "#5d6773";
+                this.craters.forEach(c => {
+                    ctx.beginPath(); ctx.ellipse(c.x, c.y, c.r, c.r*0.8, 0, 0, Math.PI*2); ctx.fill();
+                });
+                ctx.restore();
+            }
+            checkCollision(kart) {
+                let kartCX = kart.x + kart.w/2, kartCY = kart.y + kart.h/2;
+                let dx = kartCX - (this.x + this.w/2), dy = kartCY - (this.y + this.w/2);
+                return Math.sqrt(dx*dx + dy*dy) < (this.w/2 + 5); 
+            }
+        }
+
+        class Galaxy {
+            constructor() {
+                this.x = canvas.width + 500; this.y = Math.random() * canvas.height;
+                this.w = 300 + Math.random()*400; this.color = `hsla(${Math.random()*360}, 60%, 50%, 0.5)`;
+                this.speed = 0.2 + Math.random() * 0.3; this.angle = Math.random() * Math.PI;
+            }
+            update() { if(!state.isGameOver) this.x -= this.speed; }
+            draw() {
+                ctx.save(); ctx.translate(this.x, this.y); ctx.rotate(this.angle);
+                let grad = ctx.createRadialGradient(0,0,10, 0,0,this.w/2);
+                grad.addColorStop(0, "rgba(255,255,255,0.8)"); grad.addColorStop(0.2, this.color); grad.addColorStop(1, "rgba(0,0,0,0)");
+                ctx.fillStyle = grad; ctx.beginPath(); ctx.ellipse(0, 0, this.w/2, this.w/6, 0, 0, Math.PI*2); ctx.fill();
+                ctx.restore();
+            }
+        }
+
+        class Planet {
+            constructor() {
+                this.x = canvas.width + 300; this.y = Math.random() * canvas.height;
+                this.r = 80 + Math.random() * 150; this.speed = 0.5 + Math.random() * 1.5;
+                
+                let baseHue = Math.random()*360;
+                this.color1 = `hsl(${baseHue}, 80%, 40%)`;
+                this.color2 = `hsl(${(baseHue + 40) % 360}, 70%, 50%)`;
+                this.color3 = `hsl(${(baseHue - 40) % 360}, 60%, 60%)`;
+                this.type = Math.floor(Math.random() * 3); // 0=gas giant, 1=continents, 2=gradient
+                this.hasRing = Math.random() > 0.5; this.ringAngle = Math.random() * Math.PI;
+            }
+            update() { if(!state.isGameOver) this.x -= this.speed; }
+            draw() {
+                ctx.save(); ctx.translate(this.x, this.y);
+                
+                if (this.hasRing) {
+                    ctx.rotate(this.ringAngle);
+                    ctx.beginPath(); ctx.ellipse(0, 0, this.r * 1.8, this.r * 0.3, 0, Math.PI, Math.PI*2); 
+                    ctx.strokeStyle = "rgba(200, 200, 255, 0.3)"; ctx.lineWidth = 15; ctx.stroke();
+                    ctx.rotate(-this.ringAngle);
+                }
+
+                ctx.save();
+                ctx.beginPath(); ctx.arc(0, 0, this.r, 0, Math.PI*2); ctx.clip();
+                
+                if (this.type === 0) {
+                    for(let i = -this.r; i < this.r; i += 20) {
+                        ctx.fillStyle = i%40===0 ? this.color1 : (i%30===0 ? this.color2 : this.color3);
+                        ctx.fillRect(-this.r, i, this.r*2, 20);
+                    }
+                } else if (this.type === 1) {
+                    ctx.fillStyle = this.color1; ctx.fillRect(-this.r, -this.r, this.r*2, this.r*2);
+                    ctx.fillStyle = this.color2; 
+                    ctx.beginPath(); ctx.arc(-this.r*0.2, this.r*0.3, this.r*0.5, 0, Math.PI*2); ctx.fill();
+                    ctx.beginPath(); ctx.arc(this.r*0.4, -this.r*0.1, this.r*0.4, 0, Math.PI*2); ctx.fill();
+                } else {
+                    let g = ctx.createLinearGradient(-this.r, -this.r, this.r, this.r);
+                    g.addColorStop(0, this.color1); g.addColorStop(0.5, this.color2); g.addColorStop(1, this.color3);
+                    ctx.fillStyle = g; ctx.fillRect(-this.r, -this.r, this.r*2, this.r*2);
+                }
+                
+                let grad = ctx.createRadialGradient( -this.r*0.3, -this.r*0.3, this.r*0.1, 0, 0, this.r);
+                grad.addColorStop(0, 'rgba(255,255,255,0.4)'); 
+                grad.addColorStop(0.5, 'rgba(0,0,0,0)'); 
+                grad.addColorStop(1, 'rgba(0,0,0,0.8)');
+                ctx.fillStyle = grad; ctx.fillRect(-this.r, -this.r, this.r*2, this.r*2);
+                ctx.restore();
+                
+                if (this.hasRing) {
+                    ctx.rotate(this.ringAngle);
+                    ctx.beginPath(); ctx.ellipse(0, 0, this.r * 1.8, this.r * 0.3, 0, 0, Math.PI); 
+                    ctx.strokeStyle = "rgba(200, 200, 255, 0.4)"; ctx.lineWidth = 15; ctx.stroke();
+                    ctx.rotate(-this.ringAngle);
+                }
+                ctx.restore();
+            }
+        }
+
+        class MazePortal {
+            constructor(worldX) {
+                this.worldX = worldX;
+                this.y = canvas.height - CONFIG.groundHeight - 20;
+                this.w = 120; this.h = 20; this.color = '#8e44ad';
+            }
+            draw() {
+                let sX = this.worldX - state.cameraX;
+                ctx.save();
+                ctx.fillStyle = this.color;
+                ctx.shadowBlur = 20 + Math.abs(Math.sin(state.frames * 0.1)) * 10; ctx.shadowColor = this.color;
+                ctx.fillRect(sX, this.y + 10, this.w, 10);
+                // Draw a flat glow
+                let grad = ctx.createLinearGradient(sX, this.y, sX, this.y + 20);
+                grad.addColorStop(0, 'rgba(142, 68, 173, 0)');
+                grad.addColorStop(0.5, 'rgba(142, 68, 173, 0.8)');
+                grad.addColorStop(1, 'rgba(142, 68, 173, 0)');
+                ctx.fillStyle = grad; ctx.fillRect(sX - 20, this.y, this.w + 40, this.h);
+                ctx.restore();
+            }
+            checkCollision(p) {
+                let sX = this.worldX - state.cameraX;
+                return (p.x + p.width > sX && p.x < sX + this.w && p.y + p.height > this.y);
+            }
+        }
+
+        class Maze {
+            constructor(size = 15) {
+                this.size = size;
+                this.grid = Array.from({length: size}, () => Array(size).fill(1));
+                this.pRow = 0; this.pCol = 0;
+                this.generate(0, 0);
+                this.grid[size-1][size-1] = 2; // Goal
+                this.tileSize = Math.min(canvas.width, canvas.height * 0.8) / size;
+                this.offsetX = (canvas.width - this.tileSize * size) / 2;
+                this.offsetY = (canvas.height - this.tileSize * size) / 2;
+            }
+            generate(r, c) {
+                this.grid[r][c] = 0;
+                let dirs = [[0,2],[0,-2],[2,0],[-2,0]].sort(() => Math.random() - 0.5);
+                dirs.forEach(([dr, dc]) => {
+                    let nr = r + dr, nc = c + dc;
+                    if (nr >= 0 && nr < this.size && nc >= 0 && nc < this.size && this.grid[nr][nc] === 1) {
+                        this.grid[r + dr/2][c + dc/2] = 0;
+                        this.generate(nr, nc);
+                    }
+                });
+            }
+            draw() {
+                ctx.fillStyle = '#1a1a2e'; ctx.fillRect(0,0,canvas.width,canvas.height);
+                for(let r=0; r<this.size; r++) {
+                    for(let c=0; c<this.size; c++) {
+                        let x = this.offsetX + c * this.tileSize;
+                        let y = this.offsetY + r * this.tileSize;
+                        if (this.grid[r][c] === 1) {
+                            ctx.fillStyle = '#0f3460'; ctx.fillRect(x, y, this.tileSize, this.tileSize);
+                            ctx.strokeStyle = '#e94560'; ctx.lineWidth = 1; ctx.strokeRect(x,y,this.tileSize,this.tileSize);
+                        } else if (this.grid[r][c] === 2) {
+                            ctx.fillStyle = '#e94560'; 
+                            let glow = 5 + Math.sin(state.frames * 0.1) * 5;
+                            ctx.shadowBlur = glow; ctx.shadowColor = '#e94560';
+                            ctx.fillRect(x + this.tileSize*0.1, y + this.tileSize*0.1, this.tileSize*0.8, this.tileSize*0.8);
+                            ctx.shadowBlur = 0;
+                        }
+                    }
+                }
+                // Player
+                ctx.fillStyle = '#f1c40f'; 
+                ctx.beginPath(); 
+                ctx.arc(this.offsetX + (this.pCol + 0.5) * this.tileSize, this.offsetY + (this.pRow + 0.5) * this.tileSize, this.tileSize * 0.35, 0, Math.PI*2); 
+                ctx.fill();
+            }
+            move(dr, dc) {
+                let nr = this.pRow + dr, nc = this.pCol + dc;
+                if (nr >= 0 && nr < this.size && nc >= 0 && nc < this.size && this.grid[nr][nc] !== 1) {
+                    this.pRow = nr; this.pCol = nc;
+                    if (this.grid[nr][nc] === 2) {
+                        setTimeout(() => initWalkingPhase(true, true), 100);
+                    }
+                }
+            }
+        }
+
+        class Portal {
+            constructor() {
+                this.x = canvas.width; this.y = canvas.height / 2;
+                this.w = 80; this.h = 140;
+            }
+            update() { if(!state.isGameOver) this.x -= CONFIG.skySpeed; }
+            draw() {
+                ctx.save(); ctx.translate(this.x, this.y);
+                let glow = Math.abs(Math.sin(state.frames * 0.1)) * 15;
+                ctx.shadowBlur = 20 + glow; ctx.shadowColor = "#9b59b6";
+                ctx.fillStyle = "#8e44ad";
+                ctx.beginPath(); ctx.ellipse(0, 0, this.w/2, this.h/2, 0, 0, Math.PI*2); ctx.fill();
+                ctx.fillStyle = "#ecf0f1";
+                ctx.beginPath(); ctx.ellipse(0, 0, this.w/4, this.h/4, 0, 0, Math.PI*2); ctx.fill();
+                ctx.restore();
+            }
+            checkCollision(kart) {
+                return (kart.x + kart.w > this.x - this.w/2 && kart.x < this.x + this.w/2 &&
+                        kart.y + kart.h > this.y - this.h/2 && kart.y < this.y + this.h/2);
+            }
+        }
+
+
+        // ================= GLOBAL VARIABLES =================
+
+        let player;
+        let pClouds = [];
+        let particles = [];
+        let rocketShip;
+        let gObstacles = [];
+        let crimsonEnemies = [];
+        let droppedGuns = [];
+        let bullets = [];
+
+        let kart;
+        let sClouds = [];
+        let obstacles = [];
+        let flyParticles = [];
+        let spaceDecorations = [];
+        let portal;
+        let maze;
+        let mazePortal;
+
+        // ================= INITIALIZATION =================
+
+        function initWalkingPhase(preserveScore = false, fromPortal = false) {
+            GAME_MODE = 'WALKING';
+            player = new Player();
+            rocketShip = new RocketShip();
+            pClouds = []; particles = []; gObstacles = []; crimsonEnemies = [];
+            droppedGuns = []; bullets = [];
+            mazePortal = null;
+            state.cameraX = 0; state.frames = 0; state.isGameOver = false;
+            state.nextRockFrame = 100;
+            state.nextMazeFrame = fromPortal ? 99999 : 1200; // Portal appears later
+            
+            if (!preserveScore) {
+                state.score = 0;
+                state.rocketPhaseCleared = false;
+                state.startTime = Date.now();
+                state.season = "SUMMER";
+            }
+            updateAmmoUI();
+            scoreEl.innerText = state.score;
+            modeEl.innerText = "";
+            document.getElementById('endScreen').classList.remove('visible');
+            
+            for(let i=0; i<3; i++) {
+                let c = new GroundCloud(); c.x = Math.random() * canvas.width; pClouds.push(c);
+            }
+
+            if (fromPortal) {
+                state.rocketPhaseCleared = true;
+                droppedGuns.push(new GunItem());
+                state.nextRockFrame = 350; 
+            } else {
+                gObstacles.push(new QuestionBox());
+                gObstacles[0].worldX = 600;
+            }
+        }
+
+        function initRocketPhase() {
+            GAME_MODE = 'FLYING';
+            kart = new MarioKart();
+            obstacles = []; sClouds = []; flyParticles = [];
+            portal = null;
+            for(let i=0; i<5; i++) sClouds.push(new SkyCloud(Math.random() * canvas.width));
+            state.skyFrames = 0;
+            state.currentSpeed = CONFIG.skySpeed; state.isGameOver = false;
+            
+            ammoContainer.style.display = 'none';
+
+            scoreEl.innerText = state.score;
+            modeEl.innerText = "SKY HIGHWAY";
+            document.getElementById('endScreen').classList.remove('visible');
+        }
+
+        function initSpacePhase() {
+            GAME_MODE = 'SPACE';
+            obstacles = []; sClouds = []; flyParticles = []; spaceDecorations = [];
+            state.skyFrames = 0;
+            state.isGameOver = false;
+            portal = null;
+            scoreEl.innerText = state.score;
+            modeEl.innerText = "SPACE RUSH";
+            document.getElementById('endScreen').classList.remove('visible');
+            kart.y = canvas.height - kart.h - 10;
+            kart.vy = CONFIG.jumpForce * 1.5; 
+        }
+
+        function initMazePhase() {
+            GAME_MODE = 'MAZE';
+            maze = new Maze(13);
+            state.isGameOver = false;
+            modeEl.innerText = "DIGITAL MAZE";
+            document.getElementById('endScreen').classList.remove('visible');
+        }
+
+        function triggerGameOver(msg) {
+            state.isGameOver = true;
+            document.getElementById('gameOverMsg').innerText = msg;
+            document.getElementById('endScreen').classList.add('visible');
+        }
+
+        // ================= UI & EQUIPS =================
+
+        function updateAmmoUI() {
+            if (player && player.hasGun) {
+                ammoContainer.style.display = 'inline-block';
+                ammoText.innerText = player.ammo;
+            } else {
+                ammoContainer.style.display = 'none';
+            }
+        }
+
+        function dropGun() {
+            player.hasGun = false;
+            player.ammo = 0;
+            updateAmmoUI();
+        }
+
+        function equipGun() {
+            player.hasGun = true;
+            player.ammo = CONFIG.startingAmmo;
+            updateAmmoUI();
+        }
+
+
+        // ================= RENDERING =================
+
+        function animate() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            if (GAME_MODE === 'WALKING') {
+                const env = updateEnvironment();
+                const gy = canvas.height - CONFIG.groundHeight;
+
+                // Weather Gradient & Sky
+                if (state.season === "FALL" && env.cycleName !== "NIGHT") { 
+                    let grad = ctx.createLinearGradient(0, 0, 0, gy); 
+                    grad.addColorStop(0, '#d35400'); grad.addColorStop(0.5, '#e67e22'); grad.addColorStop(1, '#f39c12'); 
+                    ctx.fillStyle = grad; 
+                } else { 
+                    ctx.fillStyle = env.sky; 
+                }
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                // Moons, Suns & Stars
+                if (env.cycleName === "NIGHT") {
+                    state.stars.forEach(s => { let twinkle = (Math.sin(state.frames * 0.05 + s.phase) + 1) / 2; ctx.fillStyle = `rgba(255, 255, 255, ${twinkle})`; ctx.fillRect(s.x, s.y, s.s, s.s); });
+                    ctx.fillStyle = "#f1c40f"; ctx.beginPath(); ctx.arc(canvas.width-100, 80, 25, 0, Math.PI*2); ctx.fill(); ctx.fillStyle = env.sky; ctx.beginPath(); ctx.arc(canvas.width-85, 75, 25, 0, Math.PI*2); ctx.fill();
+                } else if (state.season === "SUMMER" && env.cycleName !== "NIGHT") { 
+                    ctx.fillStyle = "#f1c40f"; ctx.beginPath(); ctx.arc(100, 80, 35, 0, Math.PI*2); ctx.fill(); 
+                } else if (state.season === "FALL" && env.cycleName !== "NIGHT") { 
+                    ctx.fillStyle = "#c0392b"; ctx.beginPath(); ctx.arc(canvas.width/2, gy - 20, 50, 0, Math.PI, true); ctx.fill(); 
+                }
+
+                // Thunder Clouds
+                if (state.season === "RAINY") {
+                    for(let i=0; i<15; i++) {
+                        let cx = (i*160 + state.frames*0.5) % (canvas.width + 300) - 150;
+                        let cy = 20 + (i%5)*35;
+                        drawPixelCloud(cx, cy, 1.2 + (i%3)*0.5, "rgba(45, 52, 60, 0.95)");
+                    }
+                }
+
+                // Parallax Trees
+                state.trees.forEach(t => {
+                    t.x -= CONFIG.treeScrollSpeed; if (t.x + t.w < 0) t.x = canvas.width;
+                    drawTree(t.x, t.w, state.season, gy);
+                });
+
+                // Birds & Weather Particles
+                if (state.season === "SUMMER") state.birdFlock.forEach(b => b.draw());
+                state.particles.forEach(p => { p.update(); p.draw(); });
+
+                // Dynamic Ground Color
+                let groundCol = { WINTER: '#ecf0f1', FALL: '#784504', SPRING: '#2ecc71' }[state.season] || '#2d3436';
+                ctx.fillStyle = groundCol; ctx.fillRect(0, gy, canvas.width, CONFIG.groundHeight);
+                if (state.season === "SPRING") { 
+                    ctx.fillStyle = "#27ae60"; 
+                    for(let i=0; i<canvas.width; i+=40) { 
+                        let offset = state.cameraX % 40;
+                        ctx.fillRect(i - offset, gy-10, 4, 10); ctx.fillRect(i+8 - offset, gy-6, 4, 6); 
+                    } 
+                }
+                ctx.fillStyle = '#1e272e'; ctx.fillRect(0, gy, canvas.width, 4);
+
+                // Draw RocketShip unless we cleared it
+                if (!state.rocketPhaseCleared) {
+                    rocketShip.draw();
+                    if (rocketShip.checkCollision(player)) {
+                        initRocketPhase();
+                        return requestAnimationFrame(animate);
+                    }
+                }
+
+                // Guns update
+                droppedGuns.forEach(gun => {
+                    gun.update(); gun.draw();
+                    if (!state.isGameOver && gun.checkCollision(player)) {
+                        equipGun();
+                        gun.markedForDeletion = true;
+                    }
+                });
+                droppedGuns = droppedGuns.filter(g => !g.markedForDeletion);
+
+                // Bullets update
+                bullets.forEach(b => { b.update(); b.draw(); });
+                bullets = bullets.filter(b => !b.markedForDeletion);
+
+                // Obstacle Spawn Control
+                let nearRocket = !state.rocketPhaseCleared && (rocketShip.worldX - state.cameraX < 1500) && (rocketShip.worldX - state.cameraX > -600);
+
+                if (state.frames >= state.nextRockFrame && !nearRocket) {
+                    let spawnBox = true;
+                    if (player.hasGun || state.rocketPhaseCleared) {
+                        if (Math.random() > 0.5) spawnBox = false; 
+                        if (Math.random() > 0.3) {
+                            crimsonEnemies.push(new CrimsonBall());
+                        } else if (!spawnBox) {
+                            spawnBox = true; 
+                        }
+                    }
+                    
+                    if (spawnBox) {
+                        // Dino style cluster: 1 to 3 boxes
+                        let clusterCount = Math.floor(Math.random() * 3) + 1;
+                        let lastW = 0;
+                        for(let i=0; i<clusterCount; i++) {
+                            let box = new QuestionBox();
+                            box.worldX += lastW + (i > 0 ? 5 : 0);
+                            lastW += box.w + 5;
+                            gObstacles.push(box);
+                        }
+                        // Ensure larger wait times for bigger clusters so it's clearable
+                        state.nextRockFrame = state.frames + Math.floor(120 + Math.random() * 80) + (clusterCount * 25);
+                    } else {
+                        state.nextRockFrame = state.frames + Math.floor(120 + Math.random() * 80);
+                    }
+                }
+
+                // Question Boxes Handle
+                for (let i = 0; i < gObstacles.length; i++) {
+                    let obs = gObstacles[i];
+                    obs.draw();
+                    
+                    if (!state.isGameOver && obs.checkCollision(player)) {
+                        triggerGameOver("YOU LOSE!");
+                    } else if (!state.isGameOver && !obs.passed && (obs.worldX - state.cameraX) + obs.w < player.x) {
+                        obs.passed = true;
+                        state.score += 1;
+                        scoreEl.innerText = state.score;
+                    }
+
+                    for (let j = 0; j < bullets.length; j++) {
+                        if (obs.checkBulletCollision(bullets[j])) {
+                            obs.markedForDeletion = true; bullets[j].markedForDeletion = true;
+                            state.score += 1; scoreEl.innerText = state.score;
+                            // Box destruction particles
+                            for(let k=0; k<12; k++) {
+                                let screenX = obs.worldX - state.cameraX;
+                                particles.push(new Particle(
+                                    screenX + obs.w/2, obs.y + obs.h/2,
+                                    (Math.random()-0.5)*10, -Math.random()*6, Math.random()*5 + 4, '#e67e22'
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+                gObstacles = gObstacles.filter(o => !o.markedForDeletion);
+
+                // Crimson Balls Handle
+                for (let i = 0; i < crimsonEnemies.length; i++) {
+                    let enemy = crimsonEnemies[i];
+                    enemy.draw();
+                    
+                    if (!state.isGameOver && enemy.checkCollision(player)) {
+                        triggerGameOver("YOU LOSE!");
+                    } else if (!state.isGameOver && !enemy.passed && (enemy.worldX - state.cameraX) + enemy.r*2 < player.x) {
+                        enemy.passed = true;
+                    }
+
+                    for (let j = 0; j < bullets.length; j++) {
+                        if (enemy.checkBulletCollision(bullets[j])) {
+                            enemy.markedForDeletion = true; bullets[j].markedForDeletion = true;
+                            // Crimson balls grant more points
+                            state.score += 2; scoreEl.innerText = state.score;
+                            // Splatter particles
+                            for(let k=0; k<20; k++) {
+                                let screenX = enemy.worldX - state.cameraX;
+                                particles.push(new Particle(
+                                    screenX, enemy.y,
+                                    (Math.random()-0.5)*12, -Math.random()*12, Math.random()*6 + 2, '#e74c3c'
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+                crimsonEnemies = crimsonEnemies.filter(e => !e.markedForDeletion);
+
+                if (state.frames === state.nextMazeFrame) {
+                    mazePortal = new MazePortal(state.cameraX + canvas.width + 200);
+                }
+
+                if (mazePortal) {
+                    mazePortal.draw();
+                    if (mazePortal.checkCollision(player)) {
+                        initMazePhase();
+                    }
+                }
+
+                particles.forEach(p => { p.update(); p.draw(); });
+                particles = particles.filter(p => !p.markedForDeletion);
+
+                player.update(); player.draw();
+
+            } else if (GAME_MODE === 'FLYING' || GAME_MODE === 'SPACE') {
+                state.skyFrames++;
+
+                if (GAME_MODE === 'FLYING') {
+                    let grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+                    grad.addColorStop(0, "#3498db"); grad.addColorStop(1, "#85c1e9");
+                    ctx.fillStyle = grad; ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    ctx.fillStyle = "#2e86c1";
+                    for(let i = 0; i < 4; i++) {
+                        let x = (i * 400 - state.frames * 0.5) % (canvas.width + 400);
+                        ctx.beginPath(); ctx.moveTo(x - 200, canvas.height); ctx.lineTo(x, canvas.height - 150); ctx.lineTo(x + 200, canvas.height); ctx.fill();
+                    }
+
+                    if (state.frames % 120 === 0) sClouds.push(new SkyCloud());
+                    sClouds.forEach((c, i) => { if(!state.isGameOver) c.x -= c.speed; c.draw(); if(c.x + c.w < 0) sClouds.splice(i, 1); });
+                } else {
+                    ctx.fillStyle = "#000000"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                    if (!state.isGameOver && state.frames % 150 === 0 && Math.random() > 0.4) {
+                        spaceDecorations.push(Math.random() > 0.6 ? new Planet() : new Galaxy());
+                    }
+                    spaceDecorations.forEach((d, i) => { d.update(); d.draw(); if(d.x < -1000) spaceDecorations.splice(i, 1); });
+
+                    ctx.fillStyle = "white";
+                    state.stars.forEach(s => {
+                        let twinkle = Math.abs(Math.sin((state.frames * 0.05) + s.phase));
+                        ctx.globalAlpha = 0.3 + twinkle * 0.7;
+                        ctx.beginPath(); ctx.arc(s.x, s.y * 2, s.s * (1 + twinkle*0.5), 0, Math.PI*2); ctx.fill();
+                        s.x -= CONFIG.skySpeed * 1.5;
+                        if (s.x < 0) s.x = canvas.width;
+                    });
+                    ctx.globalAlpha = 1.0;
+                }
+
+                if (state.skyFrames === 800) {
+                    portal = new Portal();
+                }
+
+                if (portal) {
+                    portal.update(); portal.draw();
+                    if (portal.checkCollision(kart)) {
+                        initWalkingPhase(true, true); 
+                        return requestAnimationFrame(animate); 
+                    }
+                } else {
+                    if (!state.isGameOver && state.frames % (GAME_MODE === 'SPACE' ? 90 : 120) === 0) {
+                        obstacles.push(GAME_MODE === 'SPACE' ? new Asteroid() : new Thwomp());
+                    }
+                }
+
+                obstacles.forEach(obs => {
+                    obs.update(); obs.draw();
+                    if (GAME_MODE === 'SPACE') {
+                        if (!state.isGameOver && obs.checkCollision(kart)) {
+                            triggerGameOver("COLLISION WITH ASTEROID !");
+                        }
+                        if (!obs.passed && obs.x + obs.w < kart.x) {
+                            state.score += 10; obs.passed = true; scoreEl.innerText = state.score;
+                        }
+                    } else {
+                        if (kart.x + kart.w > obs.x && kart.x < obs.x + obs.w) {
+                            if (kart.y < obs.topHeight || kart.y + kart.h > obs.topHeight + obs.gap) {
+                                triggerGameOver("YOU HIT A THWOMP!");
+                            }
+                        }
+                        if (!obs.passed && obs.x < kart.x) {
+                            state.score += 5; obs.passed = true; scoreEl.innerText = state.score;
+                        }
+                    }
+                });
+
+                if (state.frames % 5 === 0 && !state.isGameOver) {
+                    flyParticles.push(new Particle(
+                        kart.x - 20, kart.y + kart.h/2 + (Math.random()*10-5),
+                        -state.currentSpeed - 2, (Math.random()-0.5)*2, Math.random()*2+2, GAME_MODE === 'SPACE' ? 'rgba(0, 255, 255, 0.8)' : 'rgba(241, 196, 15, 0.8)'
+                    ));
+                }
+
+                flyParticles.forEach((p, i) => { p.update(); p.draw(); if(p.markedForDeletion) flyParticles.splice(i, 1); });
+
+                kart.update(); kart.draw();
+            } else if (GAME_MODE === 'MAZE') {
+                maze.draw();
+            }
+
+            state.frames++;
+            requestAnimationFrame(animate);
+        }
+
+        // ================= INPUT HANDLING =================
+
+        const handleFire = (targetX, targetY) => {
+             if (player.hasGun && player.ammo > 0) {
+                    player.ammo--;
+                    updateAmmoUI();
+                    
+                    let originX = player.x + (player.width / 12) * 6;
+                    let originY = player.y + (player.height / 16) * 9;
+                    bullets.push(new Bullet(originX, originY, targetX, targetY));
+                    
+                    if (player.ammo <= 0) {
+                        dropGun();
+                    }
+             }
+        };
+
+        const handleInputDown = (code) => {
+            if (keys.hasOwnProperty(code)) keys[code] = true;
+            if ((GAME_MODE === 'FLYING' || GAME_MODE === 'SPACE') && (code === 'Space' || code === 'Touch') && !state.isGameOver) {
+                kart.vy = CONFIG.rocketJump;
+            }
+
+            if (GAME_MODE === 'WALKING' && !state.isGameOver) {
+                if (code === 'KeyE') {
+                    dropGun();
+                } else if (code === 'Space' || code === 'ArrowUp') {
+                    // Double jump logic
+                    if (player.jumps < 2) {
+                        player.vy = CONFIG.jumpForce;
+                        player.isGrounded = false;
+                        player.jumps++;
+                        const groundY = canvas.height - CONFIG.groundHeight;
+                        for(let i=0; i<6; i++) {
+                            particles.push(new Particle(
+                                player.x + player.width/2 + (Math.random()*16-8), Math.min(groundY, player.y + player.height),
+                                -Math.random()*2 - 1, -Math.random()*2, Math.random()*3 + 2, 'rgba(236, 240, 241, 0.6)'
+                            ));
+                        }
+                    }
+                }
+            } else if (GAME_MODE === 'MAZE' && !state.isGameOver) {
+                if (code === 'ArrowUp' || code === 'KeyW') maze.move(-1, 0);
+                if (code === 'ArrowDown' || code === 'KeyS') maze.move(1, 0);
+                if (code === 'ArrowLeft' || code === 'KeyA') maze.move(0, -1);
+                if (code === 'ArrowRight' || code === 'KeyD') maze.move(0, 1);
+            }
+        };
+
+        const handleInputUp = (code) => {
+            if (keys.hasOwnProperty(code)) keys[code] = false;
+        };
+
+        window.addEventListener('keydown', (e) => handleInputDown(e.code));
+        window.addEventListener('keyup', (e) => handleInputUp(e.code));
+
+        window.addEventListener('mousedown', (e) => {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            if ((GAME_MODE === 'FLYING' || GAME_MODE === 'SPACE') && !state.isGameOver) kart.vy = CONFIG.rocketJump;
+            if (GAME_MODE === 'WALKING' && !state.isGameOver) handleFire(e.clientX, e.clientY);
+        });
+
+        window.addEventListener('touchstart', (e) => {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            if (GAME_MODE === 'WALKING') {
+                for(let i=0; i<e.changedTouches.length; i++) {
+                    let x = e.changedTouches[i].clientX; let y = e.changedTouches[i].clientY;
+                    if (y > canvas.height - 90) { 
+                        if (x < 95) keys.ArrowLeft = true;
+                        else if (x >= 95 && x <= 180) keys.ArrowRight = true;
+                        else if (x > canvas.width - 100) keys.Space = true;
+                    } else if (x > canvas.width / 2) {
+                        // Tapping right middle side of screen shoots
+                        handleFire(x, y);
+                    } else {
+                        handleInputDown('Space');
+                    }
+                }
+            } else if (GAME_MODE === 'FLYING' || GAME_MODE === 'SPACE') {
+                handleInputDown('Touch');
+            }
+        }, {passive: false});
+
+        window.addEventListener('touchend', (e) => {
+            if (GAME_MODE === 'WALKING' && e.touches.length === 0) {
+                keys.ArrowLeft = false; keys.ArrowRight = false; keys.Space = false;
+            }
+        }, {passive: false});
+
+        resizeCanvas();
+        initWalkingPhase();
+        animate();
+    </script>
+</body>
+</html>
